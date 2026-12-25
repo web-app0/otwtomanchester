@@ -130,6 +130,89 @@ function pcm16ToWavBase64(pcmBase64: string, sampleRate = 24000): string {
   return Buffer.concat([header, pcmBytes]).toString('base64');
 }
 
+const DEFAULT_CHAT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-lite',
+];
+
+const DEFAULT_TTS_MODELS = [
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-flash-preview-tts',
+];
+
+function buildCandidateModels(primary: string | undefined, fallbacks: string[]): string[] {
+  const ordered: string[] = [];
+  if (primary && primary.trim()) {
+    ordered.push(primary.trim().replace(/^models\//, ''));
+  }
+  for (const m of fallbacks) {
+    if (!ordered.includes(m)) {
+      ordered.push(m);
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Mengambil daftar model aktif yang mendukung generateContent pada API key pengguna
+ * jika seluruh kandidat statis mengembalikan 404.
+ */
+async function discoverActiveFlashModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch(GEMINI_BASE + '?pageSize=50', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    });
+    if (!res.ok) return [];
+
+    const json = (await res.json()) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+
+    const flashModels: string[] = [];
+    for (const entry of json.models || []) {
+      const name = String(entry.name || '').replace(/^models\//, '');
+      const methods = entry.supportedGenerationMethods || [];
+      if (
+        name &&
+        methods.includes('generateContent') &&
+        name.includes('flash') &&
+        !name.includes('tts') &&
+        !name.includes('image') &&
+        !name.includes('live')
+      ) {
+        flashModels.push(name);
+      }
+    }
+    return flashModels.reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function postGenerateContent(
+  apiKey: string,
+  model: string,
+  bodyPayload: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<Response> {
+  return fetch(GEMINI_BASE + '/' + model + ':generateContent', {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify(bodyPayload),
+  });
+}
+
 /**
  * Memanggil Gemini Multimodal untuk mengevaluasi audio pengguna dan menyusun respon mentor adaptif.
  */
@@ -148,7 +231,6 @@ export async function analyzeVoiceTurnWithGemini(params: {
     throw new Error('GEMINI_API_KEY belum diatur di environment server.');
   }
 
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   const systemInstruction = buildSystemInstruction(
     params.mode,
     params.profile,
@@ -200,27 +282,52 @@ export async function analyzeVoiceTurnWithGemini(params: {
     });
   }
 
-  const response = await fetch(GEMINI_BASE + '/' + model + ':generateContent', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
+  const requestBody: Record<string, unknown> = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }],
     },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemInstruction }],
-      },
-      contents,
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.4,
-      },
-    }),
-  });
+    contents,
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.4,
+    },
+  };
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error('Gemini API error (' + response.status + '): ' + errText.slice(0, 240));
+  const candidates = buildCandidateModels(process.env.GEMINI_MODEL, DEFAULT_CHAT_MODELS);
+  let response: Response | null = null;
+  let lastErrorText = '';
+
+  for (const candidate of candidates) {
+    const res = await postGenerateContent(apiKey, candidate, requestBody);
+    if (res.ok) {
+      response = res;
+      break;
+    }
+    lastErrorText = await res.text();
+    if (res.status !== 404) {
+      throw new Error('Gemini API error (' + res.status + '): ' + lastErrorText.slice(0, 240));
+    }
+  }
+
+  // Jika seluruh kandidat statis 404, cari model Flash aktif yang diizinkan pada API key pengguna
+  if (!response) {
+    const discovered = await discoverActiveFlashModels(apiKey);
+    for (const modelName of discovered) {
+      if (candidates.includes(modelName)) continue;
+      const res = await postGenerateContent(apiKey, modelName, requestBody);
+      if (res.ok) {
+        response = res;
+        break;
+      }
+      lastErrorText = await res.text();
+      if (res.status !== 404) {
+        throw new Error('Gemini API error (' + res.status + '): ' + lastErrorText.slice(0, 240));
+      }
+    }
+  }
+
+  if (!response) {
+    throw new Error('Gemini API error (404): ' + lastErrorText.slice(0, 240));
   }
 
   const data = (await response.json()) as {
@@ -264,7 +371,7 @@ export async function analyzeVoiceTurnWithGemini(params: {
 }
 
 /**
- * Menghasilkan audio suara natural menggunakan Gemini TTS.
+ * Menghasilkan audio suara natural menggunakan Gemini TTS dengan fallback model otomatis.
  * Mengembalikan null jika model TTS tidak tersedia agar frontend otomatis memakai Web Speech fallback.
  */
 export async function synthesizeVoiceWithGemini(textToSpeak: string): Promise<{
@@ -274,44 +381,48 @@ export async function synthesizeVoiceWithGemini(textToSpeak: string): Promise<{
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !textToSpeak.trim()) return null;
 
-  const ttsModel = process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts';
+  const ttsCandidates = buildCandidateModels(process.env.GEMINI_TTS_MODEL, DEFAULT_TTS_MODELS);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
 
-  try {
-    const response = await fetch(GEMINI_BASE + '/' + ttsModel + ':generateContent', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        contents: [
+  const ttsBody: Record<string, unknown> = {
+    contents: [
+      {
+        parts: [
           {
-            parts: [
-              {
-                text:
-                  'Read the following coaching response naturally, warmly, and clearly as an English speaking mentor: ' +
-                  textToSpeak,
-              },
-            ],
+            text:
+              'Read the following coaching response naturally, warmly, and clearly as an English speaking mentor: ' +
+              textToSpeak,
           },
         ],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: 'Kore',
-              },
-            },
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: 'Kore',
           },
         },
-      }),
-    });
+      },
+    },
+  };
 
-    if (!response.ok) {
+  try {
+    let response: Response | null = null;
+    for (const ttsModel of ttsCandidates) {
+      const res = await postGenerateContent(apiKey, ttsModel, ttsBody, controller.signal);
+      if (res.ok) {
+        response = res;
+        break;
+      }
+      if (res.status !== 404) {
+        return null;
+      }
+    }
+
+    if (!response) {
       return null;
     }
 
